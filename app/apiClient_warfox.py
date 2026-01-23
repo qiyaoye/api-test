@@ -41,7 +41,8 @@ class WarfoxChatClient:
         reference_images: List[str],
         model: str = "gemini-3-pro-image-preview",
         aspect_ratio: str = "16:9",
-        image_size: str = "2K"
+        image_size: str = "2K",
+        timeout: Optional[int] = None
     ) -> Dict[str, Any]:
         """
         多图生图 - 使用多张参考图生成新图片
@@ -103,7 +104,10 @@ class WarfoxChatClient:
         headers = {"Content-Type": "application/json"}
         params = {"key": self.api_key}
         
-        response = self.session.post(url, json=payload, params=params, headers=headers)
+        # 设置超时时间（如果未指定，使用默认值600秒）
+        request_timeout = timeout if timeout is not None else 600
+        
+        response = self.session.post(url, json=payload, params=params, headers=headers, timeout=request_timeout)
         response.raise_for_status()
         
         return response.json()

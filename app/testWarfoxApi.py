@@ -10,10 +10,12 @@ import time
 from datetime import datetime
 from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill, Alignment
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, as_completed, TimeoutError as FutureTimeoutError
 import threading
 import signal
 import random
+import json
+import requests
 
 
 # 线程锁，用于保护打印输出和Excel写入
@@ -184,21 +186,45 @@ def test_image(client, test_config, test_num, excel_filename=None, timeout=300):
     start_time = time.time()
     
     try:
+        # 从generation_config中提取参数
+        generation_config = test_config.get("generation_config", {})
+        image_config = generation_config.get("imageConfig", {})
+        aspect_ratio = image_config.get("aspectRatio", "16:9")
+        image_size = image_config.get("imageSize", "2K")
+        
         # 使用线程池执行超时控制
         with ThreadPoolExecutor(max_workers=1) as executor:
+            # 将超时时间传递给create_image方法，确保HTTP请求层面也有超时控制
+            # 添加5秒缓冲时间，确保future.result超时前HTTP请求已超时
+            http_timeout = timeout + 5 if timeout else 605
+            
             future = executor.submit(
                 client.create_image,
                 prompt=test_config["prompt"],
+                reference_images=test_config.get("reference_images", []),
                 model=test_config.get("model", "gemini-2.5-flash-image"),
-                reference_images=test_config.get("reference_images"),
-                generation_config=test_config.get("generation_config")
+                aspect_ratio=aspect_ratio,
+                image_size=image_size,
+                timeout=http_timeout
             )
             
             try:
                 # 等待结果，设置超时
                 response = future.result(timeout=timeout)
-            except TimeoutError:
+            except FutureTimeoutError:
+                # future.result超时，尝试取消future
+                future.cancel()
                 raise TimeoutError(f"请求超时（{timeout}秒）")
+            except requests.Timeout as e:
+                # HTTP请求超时
+                future.cancel()
+                raise TimeoutError(f"HTTP请求超时（{timeout}秒）: {str(e)}")
+            except Exception as e:
+                # 其他异常，检查是否包含超时信息
+                if "timeout" in str(e).lower():
+                    future.cancel()
+                    raise TimeoutError(f"请求超时（{timeout}秒）: {str(e)}")
+                raise
         
         # 保存图片
         saved_images = client.save_image(
@@ -226,9 +252,96 @@ def test_image(client, test_config, test_num, excel_filename=None, timeout=300):
         result["耗时(秒)"] = round(elapsed_time, 2)
         result["错误信息"] = str(e)
         
-        with print_lock:
-            print(f"[{thread_name}] 测试 #{test_num}: 失败 ✗")
-            print(f"错误: {str(e)}")
+        # 尝试保存失败响应的JSON内容
+        error_response_data = None
+        error_json_path = None
+        
+        try:
+            # 检查异常链，因为ThreadPoolExecutor可能会包装异常
+            exceptions_to_check = [e]
+            if hasattr(e, '__cause__') and e.__cause__:
+                exceptions_to_check.append(e.__cause__)
+            if hasattr(e, '__context__') and e.__context__:
+                exceptions_to_check.append(e.__context__)
+            
+            # 遍历异常链查找HTTP错误
+            http_error = None
+            for exc in exceptions_to_check:
+                if isinstance(exc, requests.HTTPError) and hasattr(exc, 'response') and exc.response is not None:
+                    http_error = exc
+                    break
+            
+            if http_error:
+                # 找到HTTP错误，提取响应内容
+                try:
+                    error_response_data = http_error.response.json()
+                except (ValueError, json.JSONDecodeError):
+                    # 如果不是JSON格式，保存为文本
+                    error_response_data = {
+                        "status_code": http_error.response.status_code,
+                        "headers": dict(http_error.response.headers),
+                        "text": http_error.response.text
+                    }
+            else:
+                # 检查是否有响应对象（即使不是HTTPError）
+                for exc in exceptions_to_check:
+                    if hasattr(exc, 'response') and exc.response is not None:
+                        try:
+                            error_response_data = exc.response.json()
+                            break
+                        except (ValueError, json.JSONDecodeError, AttributeError):
+                            try:
+                                error_response_data = {
+                                    "status_code": getattr(exc.response, 'status_code', None),
+                                    "text": getattr(exc.response, 'text', str(exc))
+                                }
+                                break
+                            except:
+                                pass
+            
+            # 如果有响应数据，保存为JSON文件
+            if error_response_data:
+                error_output_dir = Path(test_config.get("output_dir", "temp")) / "error_responses"
+                error_output_dir.mkdir(parents=True, exist_ok=True)
+                
+                timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+                error_json_filename = f"error_{test_num}_{timestamp}.json"
+                error_json_path = error_output_dir / error_json_filename
+                
+                # 添加额外的错误信息到JSON中
+                error_json_data = {
+                    "test_num": test_num,
+                    "error_message": str(e),
+                    "error_type": type(e).__name__,
+                    "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    "elapsed_time": round(elapsed_time, 2),
+                    "request_config": {
+                        "prompt": test_config.get("prompt", ""),
+                        "model": test_config.get("model", "gemini-2.5-flash-image"),
+                        "reference_images": test_config.get("reference_images", [])
+                    },
+                    "response_data": error_response_data
+                }
+                
+                with open(error_json_path, 'w', encoding='utf-8') as f:
+                    json.dump(error_json_data, f, ensure_ascii=False, indent=2)
+                
+                result["错误信息"] = f"{str(e)} [响应已保存: {error_json_path}]"
+                
+                with print_lock:
+                    print(f"[{thread_name}] 测试 #{test_num}: 失败 ✗")
+                    print(f"错误: {str(e)}")
+                    print(f"错误响应已保存到: {error_json_path}")
+            else:
+                with print_lock:
+                    print(f"[{thread_name}] 测试 #{test_num}: 失败 ✗")
+                    print(f"错误: {str(e)}")
+        except Exception as save_error:
+            # 如果保存JSON失败，不影响主流程
+            with print_lock:
+                print(f"[{thread_name}] 测试 #{test_num}: 失败 ✗")
+                print(f"错误: {str(e)}")
+                print(f"⚠️  保存错误响应失败: {save_error}")
     
     # 实时更新Excel
     if excel_filename:
