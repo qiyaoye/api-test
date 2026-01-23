@@ -507,14 +507,12 @@ if __name__ == "__main__":
         "gemini-3-pro-image-preview"  # 只测试这一个模型
     ]
 
-
     
-    
-    NUM_REQUESTS = 1  # 每个模型测试20次
-    MAX_WORKERS = 1   # 20并发
+    NUM_REQUESTS = 20  # 每个模型测试20次
+    MAX_WORKERS = 20   # 20并发
     TIMEOUT = 600      # 10分钟超时
     OUTPUT_BASE_DIR = "temp/warfox"  # 输出基础目录
-    REQUEST_INTERVAL = (0.5, 1)  # 请求间隔范围（秒），模拟真实用户行为
+    REQUEST_INTERVAL = (0, 0)  # 请求间隔范围（秒），模拟真实用户行为
     
     print("=" * 80)
     print("Warfox API 多图参考生成性能测试")
